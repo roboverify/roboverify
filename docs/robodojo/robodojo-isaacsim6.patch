@@ -1,0 +1,693 @@
+diff --git a/env/camera_manager/camera_manager.py b/env/camera_manager/camera_manager.py
+index 501b741..1c1b51e 100644
+--- a/env/camera_manager/camera_manager.py
++++ b/env/camera_manager/camera_manager.py
+@@ -22,6 +22,7 @@ from env_cfg.camera.template import *
+ from utils.rotations import (
+     euler_angles_to_quat,
+ )
++from utils.isaac_compat import legacy_physics_sim_view
+ 
+ REAL_MAP = {
+     "Gemini_345Lg": GEMINI_345LG,
+@@ -147,7 +148,7 @@ class CameraManager:
+         """
+         This method should be called after the simulation context is created.
+         """
+-        self.physics_sim_view = SimulationManager.get_physics_sim_view()
++        self.physics_sim_view = legacy_physics_sim_view()
+         for env_id in range(self.num_envs):
+             for camera_xform in self.cameras_xform[env_id]:
+                 camera_xform.initialize(self.physics_sim_view)
+diff --git a/env/camera_manager/capture/camera_view.py b/env/camera_manager/capture/camera_view.py
+index 39fbec1..794f389 100644
+--- a/env/camera_manager/capture/camera_view.py
++++ b/env/camera_manager/capture/camera_view.py
+@@ -350,6 +350,14 @@ class CameraView(XFormPrim):
+ 
+             # use a warp kernel to convert the linear sensor data to a batch of images
+             num_tiles_x = self.tiled_resolution[0] // width
++            # the kernel indexes the flat buffer without bounds checks; fail loudly instead of reading out of bounds
++            needed = channels * self.tiled_resolution[0] * self.tiled_resolution[1]
++            if tiled_data.size < needed:
++                raise RuntimeError(
++                    f"Tiled '{annotator_type}' buffer too small: shape={tuple(tiled_data.shape)} dtype={tiled_data.dtype}"
++                    f" device={tiled_data.device} size={tiled_data.size}, expected >= {needed}"
++                    f" (tiled_resolution={self.tiled_resolution}, channels={channels}, cameras={num_cameras})"
++                )
+             wp.launch(
+                 kernel=reshape_tiled_image,
+                 dim=(num_cameras, height, width),
+diff --git a/env/environment/base_env.py b/env/environment/base_env.py
+index bcde808..9256f1d 100644
+--- a/env/environment/base_env.py
++++ b/env/environment/base_env.py
+@@ -7,7 +7,7 @@ from isaaclab.scene import InteractiveSceneCfg
+ from isaaclab_tasks.utils import parse_env_cfg  # this need dynamic import
+ from isaacsim.core.utils.stage import get_current_stage
+ from omegaconf import DictConfig, OmegaConf
+-from omni.physx import acquire_physx_interface
++from utils.isaac_compat import acquire_physx_interface
+ 
+ from env.environment.isaac.isaac_rl_env import IsaacRLEnv
+ from env.seeding import seed_everywhere
+@@ -178,8 +178,17 @@ class BaseEnv(gym.Env):
+             self.config.get("frequency_settings"),
+         )
+ 
+-        _apply_render_settings(self.sim_cfg.sim.render, render_config, frequency_settings)
+-        _apply_physx_settings(self.sim_cfg.sim.physx, physx_config)
++        if hasattr(self.sim_cfg.sim, "render"):  # Isaac Lab 2.3: RenderCfg on SimulationCfg
++            _apply_render_settings(self.sim_cfg.sim.render, render_config, frequency_settings)
++        else:  # Isaac Lab 3.0 removed SimulationCfg.render; apply the same settings to the global RTX renderer
++            from utils.isaac_compat import apply_rtx_render_settings
++
++            carb_settings = dict(render_config.get("carb_settings") or {})
++            carb_settings.update(frequency_settings)
++            apply_rtx_render_settings(render_config, carb_settings)
++        _apply_physx_settings(
++            self.sim_cfg.sim.physics if hasattr(self.sim_cfg.sim, "physics") else self.sim_cfg.sim.physx, physx_config
++        )
+ 
+     def sim_step(self, render: bool = True):
+         """
+@@ -193,11 +202,17 @@ class BaseEnv(gym.Env):
+         This function will be called after simulation context is created
+         """
+         # enable cpu garment and deformable
++        from utils.isaac_compat import configure_legacy_simulation_manager, patch_simulation_context_render
++
++        configure_legacy_simulation_manager()  # Isaac Lab 3.0: legacy prims use torch on the GPU, as under 2.3
++        patch_simulation_context_render()  # Isaac Lab 3.0: headless render() pumps Kit for the annotators, as 2.3
+         self.physics_interface = acquire_physx_interface()
+         self.physics_interface.overwrite_gpu_setting(1)
+ 
+         # expose physics context
+-        self.physics_context = sim.sim.get_physics_context()
++        # Isaac Lab 3.0's SimulationContext has no get_physics_context(); RoboDojo stores it but never reads it
++        get_physics_context = getattr(sim.sim, "get_physics_context", None)
++        self.physics_context = get_physics_context() if get_physics_context else None
+ 
+     def close(self):
+         try:
+diff --git a/env/environment/isaac/direct_rl_env.py b/env/environment/isaac/direct_rl_env.py
+index 3c13f7a..5763f6e 100644
+--- a/env/environment/isaac/direct_rl_env.py
++++ b/env/environment/isaac/direct_rl_env.py
+@@ -1,9 +1,11 @@
+ from isaaclab.envs.direct_rl_env import DirectRLEnv
+ 
++from utils.isaac_compat import is_rendering as sim_is_rendering
++
+ 
+ class CustomDirectRLEnv(DirectRLEnv):
+     def sim_step(self, render: bool = True):
+-        is_rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
++        is_rendering = sim_is_rendering(self.sim)
+ 
+         for _ in range(self.cfg.decimation):
+             self._sim_step_counter += 1
+diff --git a/env/environment/isaac/isaac_rl_env.py b/env/environment/isaac/isaac_rl_env.py
+index 92f2f60..edda2f0 100644
+--- a/env/environment/isaac/isaac_rl_env.py
++++ b/env/environment/isaac/isaac_rl_env.py
+@@ -2,7 +2,16 @@ from collections.abc import Sequence
+ 
+ from isaaclab.envs import DirectRLEnvCfg
+ from isaaclab.scene import InteractiveSceneCfg
+-from isaaclab.sim import PhysxCfg, SimulationCfg
++from isaaclab.sim import SimulationCfg
++
++try:  # Isaac Lab 3.0: PhysX config lives in isaaclab_physx and is passed as SimulationCfg(physics=...)
++    from isaaclab_physx.physics import PhysxCfg
++
++    _PHYSICS_FIELD = "physics"
++except ImportError:  # Isaac Lab 2.3: SimulationCfg(physx=...)
++    from isaaclab.sim import PhysxCfg
++
++    _PHYSICS_FIELD = "physx"
+ from isaaclab.utils import configclass
+ 
+ from env.environment.isaac.direct_rl_env import CustomDirectRLEnv
+@@ -23,7 +32,7 @@ class IsaacRLEnvCfg(DirectRLEnvCfg):
+     sim: SimulationCfg = SimulationCfg(
+         device="cuda:0",
+         gravity=(0.0, 0.0, -9.81),
+-        physx=PhysxCfg(),
++        **{_PHYSICS_FIELD: PhysxCfg()},
+     )
+ 
+ 
+@@ -37,7 +46,10 @@ class IsaacRLEnv(CustomDirectRLEnv):
+ 
+     def _setup_scene(self):
+         self.func["_setup_scene"](self)
+-        self.scene.clone_environments(copy_from_source=True)
++        if hasattr(self.scene, "clone_environments"):  # Isaac Lab 2.3
++            self.scene.clone_environments(copy_from_source=True)
++        elif self.scene.num_envs > 1:  # Isaac Lab 3.0 removed clone_environments; single-env runs need no cloning
++            raise NotImplementedError("Isaac Lab 3.0 port supports num_envs=1 only (env cloning is not ported)")
+         self.func["_post_setup_scene"](self)
+ 
+     def _get_observations(self):
+diff --git a/env/robot_manager/robot_config/franka.py b/env/robot_manager/robot_config/franka.py
+index 096bf2f..be0ffbb 100644
+--- a/env/robot_manager/robot_config/franka.py
++++ b/env/robot_manager/robot_config/franka.py
+@@ -3,6 +3,7 @@ from isaaclab.assets.articulation import ArticulationCfg
+ import isaaclab.sim as sim_utils
+ 
+ from env.global_configs import ROBOTS_PATH
++from utils.isaac_compat import to_isaaclab_quat
+ 
+ 
+ def get_robot_config():
+@@ -34,7 +35,7 @@ def get_robot_config():
+                 "panda_finger_joint2": 0.04,
+             },
+             pos=(0.25, -0.25, 0.0),
+-            rot=(0.707, 0, 0, 0.707),
++            rot=to_isaaclab_quat((0.707, 0, 0, 0.707)),
+         ),
+         actuators={
+             "panda_shoulder": ImplicitActuatorCfg(
+diff --git a/env/robot_manager/robot_config/x5.py b/env/robot_manager/robot_config/x5.py
+index 7fb65da..7001f0d 100644
+--- a/env/robot_manager/robot_config/x5.py
++++ b/env/robot_manager/robot_config/x5.py
+@@ -3,6 +3,7 @@ from isaaclab.assets.articulation import ArticulationCfg
+ import isaaclab.sim as sim_utils
+ 
+ from env.global_configs import ROBOTS_PATH
++from utils.isaac_compat import to_isaaclab_quat
+ 
+ 
+ def get_robot_config():
+@@ -32,7 +33,7 @@ def get_robot_config():
+                 "joint8": 0.044,
+             },
+             pos=(0.25, -0.25, 0.0),
+-            rot=(0.707, 0, 0, 0.707),
++            rot=to_isaaclab_quat((0.707, 0, 0, 0.707)),
+         ),
+         actuators={
+             "arm": ImplicitActuatorCfg(
+diff --git a/env/robot_manager/robot_manager.py b/env/robot_manager/robot_manager.py
+index 11b552c..05c62ff 100644
+--- a/env/robot_manager/robot_manager.py
++++ b/env/robot_manager/robot_manager.py
+@@ -15,6 +15,7 @@ from env.global_configs import ENV_REGEX_NAMESPACE
+ from env.planner_manager.curobo_planner import CuroboPlanner
+ from env.robot_manager.control_manager import ControlManager, MetaControl
+ from utils.ensure_usd_path import ensure_usd_path
++from utils.isaac_compat import pose_from_isaaclab, to_isaaclab_quat
+ 
+ 
+ class RobotManager:
+@@ -145,7 +146,7 @@ class RobotManager:
+         key = self.robot_key[self.robot_list.index(robot)]
+         entity_link = key.body_names
+         env_origin_pos = deepcopy(self.scene.env_origins)
+-        link_pose = key.data.body_link_pose_w.clone()
++        link_pose = pose_from_isaaclab(key.data.body_link_pose_w.clone())  # (w, x, y, z) on 2.3 and 3.0
+ 
+         if link_name not in entity_link:
+             raise ValueError(f"Link name {link_name} not found in robot {robot.robot_name}")
+@@ -624,7 +625,7 @@ class RobotManager:
+             prim_path=f"{ENV_REGEX_NAMESPACE}/robot{idx}",
+             init_state=ArticulationCfg.InitialStateCfg(
+                 pos=base_pose[:3],
+-                rot=base_pose[-4:],
++                rot=to_isaaclab_quat(base_pose[-4:]),
+                 joint_pos=scene_cfg.init_state.joint_pos,
+             ),
+         )
+diff --git a/env/scene_manager/objects/articulation.py b/env/scene_manager/objects/articulation.py
+index 1ed9a40..a0b8f7f 100644
+--- a/env/scene_manager/objects/articulation.py
++++ b/env/scene_manager/objects/articulation.py
+@@ -15,6 +15,7 @@ import omni.physx.scripts.utils as physx_utils
+ import omni.usd
+ from pxr import PhysxSchema, Usd, UsdGeom, UsdPhysics, UsdShade
+ import torch
++from utils.isaac_compat import legacy_physics_sim_view
+ 
+ 
+ class ArticulationObject(SingleArticulation):
+@@ -230,7 +231,7 @@ class ArticulationObject(SingleArticulation):
+         return modified_config
+ 
+     def initialize(self):
+-        self.physics_sim_view = SimulationManager.get_physics_sim_view()
++        self.physics_sim_view = legacy_physics_sim_view()
+         super().initialize(physics_sim_view=self.physics_sim_view)
+         self.upper_joint_positions = self.dof_properties["upper"].copy()
+         self.lower_joint_positions = self.dof_properties["lower"].copy()
+diff --git a/env/scene_manager/objects/dynamic.py b/env/scene_manager/objects/dynamic.py
+index 4da8a60..c389265 100644
+--- a/env/scene_manager/objects/dynamic.py
++++ b/env/scene_manager/objects/dynamic.py
+@@ -12,6 +12,7 @@ from pxr import Gf, Usd, UsdGeom
+ import torch
+ 
+ from env.scene_manager.layout_manager import LayoutManager
++from utils.isaac_compat import legacy_physics_sim_view
+ 
+ 
+ class DynamicObject(_SinglePrimWrapper):
+@@ -76,7 +77,7 @@ class DynamicObject(_SinglePrimWrapper):
+         super().__init__(view=self._xform_prim_view)
+ 
+     def initialize(self):
+-        self.physics_sim_view = SimulationManager.get_physics_sim_view()
++        self.physics_sim_view = legacy_physics_sim_view()
+         super().initialize(physics_sim_view=self.physics_sim_view)
+ 
+     def _find_first_mesh_in_hierarchy(self, prim_path: str) -> str | None:
+diff --git a/env/scene_manager/objects/fluid.py b/env/scene_manager/objects/fluid.py
+index 4d2aa3c..f158032 100644
+--- a/env/scene_manager/objects/fluid.py
++++ b/env/scene_manager/objects/fluid.py
+@@ -4,7 +4,7 @@ import carb
+ from isaacsim.core.utils.prims import delete_prim, is_prim_path_valid
+ from isaacsim.core.utils.stage import add_reference_to_stage, get_current_stage
+ from isaacsim.core.utils.string import find_unique_string_name
+-from isaacsim.replicator.behavior.utils.scene_utils import create_mdl_material
++from utils.isaac_compat import create_mdl_material
+ import numpy as np
+ from omegaconf import DictConfig, ListConfig
+ import omni.kit.commands
+diff --git a/env/scene_manager/objects/garment.py b/env/scene_manager/objects/garment.py
+index 377a4f0..14027e3 100644
+--- a/env/scene_manager/objects/garment.py
++++ b/env/scene_manager/objects/garment.py
+@@ -12,6 +12,7 @@ from omegaconf import DictConfig
+ import omni.kit.commands
+ from pxr import Usd, UsdGeom, UsdShade, Vt
+ import torch
++from utils.isaac_compat import legacy_physics_sim_view
+ 
+ 
+ class GarmentObject(SingleClothPrim):
+@@ -352,7 +353,7 @@ class GarmentObject(SingleClothPrim):
+         if self._device == "cpu":
+             self.initial_points_positions = self._get_points_pose().detach().cpu().numpy()
+         else:
+-            self.physics_sim_view = SimulationManager.get_physics_sim_view()
++            self.physics_sim_view = legacy_physics_sim_view()
+             self._cloth_prim_view.initialize(self.physics_sim_view)
+             self.initial_points_positions = self._cloth_prim_view.get_world_positions()
+ 
+diff --git a/env/scene_manager/objects/geometry.py b/env/scene_manager/objects/geometry.py
+index e41200f..46a365d 100644
+--- a/env/scene_manager/objects/geometry.py
++++ b/env/scene_manager/objects/geometry.py
+@@ -14,6 +14,7 @@ import omni.kit.commands
+ import omni.usd
+ from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
+ import torch
++from utils.isaac_compat import legacy_physics_sim_view
+ 
+ 
+ class GeometryObject(SingleGeometryPrim):
+@@ -287,7 +288,7 @@ class GeometryObject(SingleGeometryPrim):
+         return {"root_pose": root_pose}
+ 
+     def initialize(self):
+-        self.physics_sim_view = SimulationManager.get_physics_sim_view()
++        self.physics_sim_view = legacy_physics_sim_view()
+         super().initialize(physics_sim_view=self.physics_sim_view)
+ 
+     def hide_prim(self, prim_path: str):
+diff --git a/env/scene_manager/objects/ground.py b/env/scene_manager/objects/ground.py
+index 5a7d81b..0564d7c 100644
+--- a/env/scene_manager/objects/ground.py
++++ b/env/scene_manager/objects/ground.py
+@@ -14,7 +14,7 @@ from isaacsim.core.utils.prims import (
+ )
+ from isaacsim.core.utils.stage import get_current_stage
+ from isaacsim.core.utils.string import find_unique_string_name
+-from isaacsim.replicator.behavior.utils.scene_utils import create_mdl_material
++from utils.isaac_compat import create_mdl_material
+ import numpy as np
+ from omegaconf import DictConfig
+ import omni.kit.commands
+diff --git a/env/scene_manager/objects/rigid.py b/env/scene_manager/objects/rigid.py
+index 0a2f092..b9587ab 100644
+--- a/env/scene_manager/objects/rigid.py
++++ b/env/scene_manager/objects/rigid.py
+@@ -13,6 +13,7 @@ from pxr import Gf, Sdf, Usd, UsdGeom
+ import torch
+ 
+ from env.scene_manager.layout_manager import LayoutManager
++from utils.isaac_compat import legacy_physics_sim_view
+ 
+ 
+ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
+@@ -235,7 +236,7 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
+         self._apply_default_velocities()
+ 
+     def initialize(self):
+-        self.physics_sim_view = SimulationManager.get_physics_sim_view()
++        self.physics_sim_view = legacy_physics_sim_view()
+         super().initialize(physics_sim_view=self.physics_sim_view)
+ 
+     def _apply_default_velocities(self):
+diff --git a/env/scene_manager/objects/table.py b/env/scene_manager/objects/table.py
+index 8ba4c70..97ca47d 100644
+--- a/env/scene_manager/objects/table.py
++++ b/env/scene_manager/objects/table.py
+@@ -14,7 +14,7 @@ from isaacsim.core.utils.prims import (
+ )
+ import isaacsim.core.utils.stage as stage_utils
+ from isaacsim.core.utils.string import find_unique_string_name
+-from isaacsim.replicator.behavior.utils.scene_utils import create_mdl_material
++from utils.isaac_compat import create_mdl_material
+ import numpy as np
+ import omni.kit.commands
+ from omni.physx.scripts import physicsUtils
+diff --git a/env_cfg/rendering_modes/balanced.kit b/env_cfg/rendering_modes/balanced.kit
+new file mode 100644
+index 0000000..19094b9
+--- /dev/null
++++ b/env_cfg/rendering_modes/balanced.kit
+@@ -0,0 +1,38 @@
++# Isaac Lab v2.3.2 apps/rendering_modes/balanced.kit (BSD-3-Clause, Isaac Lab Project Developers).
++# Vendored so Isaac Lab 3.0, which dropped these presets, renders like Isaac Lab 2.3.
++rtx.translucency.enabled = false
++
++rtx.reflections.enabled = false
++rtx.reflections.denoiser.enabled = true
++
++# this will be ignored when RR (dldenoiser) is enabled
++# rtx.directLighting.sampledLighting.denoisingTechnique = 0
++rtx.directLighting.sampledLighting.enabled = true
++
++rtx.sceneDb.ambientLightIntensity = 1.0
++
++rtx.shadows.enabled = true
++
++rtx.indirectDiffuse.enabled = false
++rtx.indirectDiffuse.denoiser.enabled = true
++
++# rtx.domeLight.upperLowerStrategy = 3
++
++rtx.ambientOcclusion.enabled = false
++rtx.ambientOcclusion.denoiserMode = 1
++
++rtx.raytracing.subpixel.mode = 0
++rtx.raytracing.cached.enabled = true
++
++# DLSS frame gen does not yet support tiled camera well
++rtx-transient.dlssg.enabled = false
++rtx-transient.dldenoiser.enabled = true
++
++# Set the DLSS model
++rtx.post.dlss.execMode = 1 # can be 0 (Performance), 1 (Balanced), 2 (Quality), or 3 (Auto)
++
++# Avoids replicator warning
++rtx.pathtracing.maxSamplesPerLaunch = 1000000
++
++# Avoids silent trimming of tiles
++rtx.viewTile.limit = 1000000
+diff --git a/env_cfg/rendering_modes/performance.kit b/env_cfg/rendering_modes/performance.kit
+new file mode 100644
+index 0000000..1076f43
+--- /dev/null
++++ b/env_cfg/rendering_modes/performance.kit
+@@ -0,0 +1,37 @@
++# Isaac Lab v2.3.2 apps/rendering_modes/performance.kit (BSD-3-Clause, Isaac Lab Project Developers).
++# Vendored so Isaac Lab 3.0, which dropped these presets, renders like Isaac Lab 2.3.
++rtx.translucency.enabled = false
++
++rtx.reflections.enabled = false
++rtx.reflections.denoiser.enabled = false
++
++rtx.directLighting.sampledLighting.denoisingTechnique = 0
++rtx.directLighting.sampledLighting.enabled = false
++
++rtx.sceneDb.ambientLightIntensity = 1.0
++
++rtx.shadows.enabled = true
++
++rtx.indirectDiffuse.enabled = false
++rtx.indirectDiffuse.denoiser.enabled = false
++
++rtx.domeLight.upperLowerStrategy = 3
++
++rtx.ambientOcclusion.enabled = false
++rtx.ambientOcclusion.denoiserMode = 1
++
++rtx.raytracing.subpixel.mode = 0
++rtx.raytracing.cached.enabled = false
++
++# DLSS frame gen does not yet support tiled camera well
++rtx-transient.dlssg.enabled = false
++rtx-transient.dldenoiser.enabled = false
++
++# Set the DLSS model
++rtx.post.dlss.execMode = 0 # can be 0 (Performance), 1 (Balanced), 2 (Quality), or 3 (Auto)
++
++# Avoids replicator warning
++rtx.pathtracing.maxSamplesPerLaunch = 1000000
++
++# Avoids silent trimming of tiles
++rtx.viewTile.limit = 1000000
+diff --git a/env_cfg/rendering_modes/quality.kit b/env_cfg/rendering_modes/quality.kit
+new file mode 100644
+index 0000000..19b4eb2
+--- /dev/null
++++ b/env_cfg/rendering_modes/quality.kit
+@@ -0,0 +1,38 @@
++# Isaac Lab v2.3.2 apps/rendering_modes/quality.kit (BSD-3-Clause, Isaac Lab Project Developers).
++# Vendored so Isaac Lab 3.0, which dropped these presets, renders like Isaac Lab 2.3.
++rtx.translucency.enabled = true
++
++rtx.reflections.enabled = true
++rtx.reflections.denoiser.enabled = true
++
++# this will be ignored when RR (dldenoiser) is enabled
++# rtx.directLighting.sampledLighting.denoisingTechnique = 0
++rtx.directLighting.sampledLighting.enabled = true
++
++rtx.sceneDb.ambientLightIntensity = 1.0
++
++rtx.shadows.enabled = true
++
++rtx.indirectDiffuse.enabled = true
++rtx.indirectDiffuse.denoiser.enabled = true
++
++# rtx.domeLight.upperLowerStrategy = 4
++
++rtx.ambientOcclusion.enabled = true
++rtx.ambientOcclusion.denoiserMode = 0
++
++rtx.raytracing.subpixel.mode = 1
++rtx.raytracing.cached.enabled = true
++
++# DLSS frame gen does not yet support tiled camera well
++rtx-transient.dlssg.enabled = false
++rtx-transient.dldenoiser.enabled = true
++
++# Set the DLSS model
++rtx.post.dlss.execMode = 2 # can be 0 (Performance), 1 (Balanced), 2 (Quality), or 3 (Auto)
++
++# Avoids replicator warning
++rtx.pathtracing.maxSamplesPerLaunch = 1000000
++
++# Avoids silent trimming of tiles
++rtx.viewTile.limit = 1000000
+diff --git a/utils/isaac_compat.py b/utils/isaac_compat.py
+new file mode 100644
+index 0000000..ec2267b
+--- /dev/null
++++ b/utils/isaac_compat.py
+@@ -0,0 +1,188 @@
++"""Compatibility shims so RoboDojo runs on Isaac Sim 5.1 / Isaac Lab 2.3 and Isaac Sim 6.x / Isaac Lab 3.0.
++
++Import Kit-dependent helpers from here only after the simulation app has started.
++"""
++
++try:  # Isaac Sim <= 5.1
++    from omni.physx import acquire_physx_interface
++except ImportError:  # Isaac Sim 6.x no longer re-exports it from omni.physx
++    from omni.physx.bindings._physx import acquire_physx_interface
++
++try:  # Isaac Sim <= 5.1
++    from isaacsim.replicator.behavior.utils.scene_utils import create_mdl_material
++except ImportError:  # removed from isaacsim.replicator.behavior in Isaac Sim 6.x; same implementation as 5.1
++    import omni.kit.commands
++    import omni.usd
++    from pxr import Sdf, UsdShade
++
++    def create_mdl_material(mtl_url: str, mtl_name: str, mtl_path: str) -> UsdShade.Material:
++        """Creates an MDL material at the given path with the specified URL and name."""
++        omni.kit.commands.execute("CreateMdlMaterialPrim", mtl_url=mtl_url, mtl_name=mtl_name, mtl_path=mtl_path)
++        stage = omni.usd.get_context().get_stage()
++        mtl_prim = stage.GetPrimAtPath(mtl_path)
++        shader = UsdShade.Shader(omni.usd.get_shader_from_material(mtl_prim, get_prim=True))
++        shader.CreateInput("diffuse_texture", Sdf.ValueTypeNames.Asset)
++        shader.CreateInput("project_uvw", Sdf.ValueTypeNames.Bool)
++        shader.CreateInput("texture_scale", Sdf.ValueTypeNames.Float2)
++        shader.CreateInput("texture_rotate", Sdf.ValueTypeNames.Float)
++        return UsdShade.Material(mtl_prim)
++
++_RENDERING_MODES_DIR = __import__("pathlib").Path(__file__).resolve().parent.parent / "env_cfg" / "rendering_modes"
++
++
++def apply_rtx_render_settings(render_config: dict, carb_settings: dict | None = None) -> None:
++    """Isaac Lab 3.0 replacement for ``SimulationCfg.render`` (``RenderCfg``), which Isaac Lab 3.0 removed.
++
++    Applies settings in Isaac Lab 2.3's order: the ``rendering_mode`` preset (vendored 2.3 ``.kit`` file), then the
++    named render fields, then raw ``carb_settings``. RTX settings are process-global carb settings, so they can be
++    applied before the simulation context is created, as Isaac Lab 2.3 did.
++    """
++    import flatdict
++    import toml
++    from isaaclab_physx.renderers.isaac_rtx_renderer_cfg import IsaacRtxRendererGlobalSettingsCfg
++    from isaaclab_physx.renderers.isaac_rtx_renderer_utils import apply_isaac_rtx_global_settings
++
++    settings = {k: v for k, v in render_config.items() if k not in ("rendering_mode", "carb_settings")}
++    mode = render_config.get("rendering_mode") or "balanced"
++    preset_file = _RENDERING_MODES_DIR / f"{mode}.kit"
++    if not preset_file.exists():
++        raise ValueError(f"rendering_mode '{mode}' not in {sorted(p.stem for p in _RENDERING_MODES_DIR.glob('*.kit'))}")
++    preset = dict(flatdict.FlatDict(toml.loads(preset_file.read_text()), delimiter="."))
++    # 1. preset, 2. named fields, 3. raw carb settings: each step overrides the previous one
++    apply_isaac_rtx_global_settings(
++        IsaacRtxRendererGlobalSettingsCfg(carb_settings={"/" + k.replace(".", "/"): v for k, v in preset.items()})
++    )
++    apply_isaac_rtx_global_settings(IsaacRtxRendererGlobalSettingsCfg(**settings))
++    if carb_settings:
++        apply_isaac_rtx_global_settings(IsaacRtxRendererGlobalSettingsCfg(carb_settings=dict(carb_settings)))
++
++
++def legacy_physics_sim_view():
++    """Physics simulation view for the legacy ``isaacsim.core.prims`` wrappers RoboDojo uses.
++
++    Those wrappers read ``isaacsim.core.simulation_manager.SimulationManager.get_physics_sim_view()`` internally. Under
++    Isaac Lab 3.0 the legacy manager never creates that view (Isaac Lab's PhysX manager drives physics), so build one
++    here, and rebuild it whenever an Isaac Lab reset invalidates it. On Isaac Lab 2.3 this is a plain lookup.
++    """
++    from isaacsim.core.simulation_manager import SimulationManager
++
++    if not _ISAACLAB3:
++        return SimulationManager.get_physics_sim_view()
++    import omni.physx
++
++    # Isaac Lab 3.0 attaches PhysX to the stage directly; prims spawned afterwards are only parsed when pending USD
++    # changes are flushed, so flush before a view pattern is matched against the PhysX scene.
++    omni.physx.get_physx_simulation_interface().flush_changes()
++    view = SimulationManager._physics_sim_view
++    if view is not None and view.is_valid:
++        return view
++    # Isaac Lab 3.0's own view uses the "warp" frontend; RoboDojo was written against Isaac Lab 2.3, where the legacy
++    # wrappers shared Isaac Lab's torch view. Build a torch view on the same PhysX scene, as the legacy manager would.
++    import omni.physics.tensors
++    from isaaclab.sim.utils.stage import get_current_stage_id
++
++    configure_legacy_simulation_manager()
++    kwargs = {"backend": SimulationManager._engine} if getattr(SimulationManager, "_engine", None) else {}
++    view = omni.physics.tensors.create_simulation_view(
++        SimulationManager.get_backend(), stage_id=get_current_stage_id(), **kwargs
++    )
++    view.set_subspace_roots("/")
++    SimulationManager._physics_sim_view = view
++    return view
++
++
++try:
++    import isaaclab_physx  # noqa: F401
++
++    _ISAACLAB3 = True
++except ImportError:
++    _ISAACLAB3 = False
++
++
++def configure_legacy_simulation_manager() -> None:
++    """Under Isaac Lab 3.0, make the legacy ``SimulationManager`` use torch on the GPU, as under Isaac Lab 2.3.
++
++    The legacy prim wrappers pick their tensor backend from the legacy manager when they are constructed, so call
++    this right after the simulation context exists and before any scene objects are created.
++    """
++    if not _ISAACLAB3:
++        return
++    from isaacsim.core.simulation_manager import SimulationManager
++
++    if "cuda" in SimulationManager.get_physics_sim_device() and SimulationManager.get_backend() == "numpy":
++        SimulationManager.set_backend("torch")
++    # Legacy wrappers call SimulationManager.get_physics_sim_view() directly (e.g. RigidPrim.__init__ once physics is
++    # running); route those calls through legacy_physics_sim_view() so they never get a missing or invalidated view.
++    if not getattr(SimulationManager, "_robodojo_view_patched", False):
++        SimulationManager.get_physics_sim_view = classmethod(lambda cls: legacy_physics_sim_view())
++        SimulationManager._robodojo_view_patched = True
++
++
++def patch_simulation_context_render() -> None:
++    """Under Isaac Lab 3.0, make ``SimulationContext.render()`` pump the Kit app headlessly, as Isaac Lab 2.3 did.
++
++    Isaac Lab 3.0's ``render()`` only runs ``app.update()`` through a Kit visualizer (GUI); headless camera frames are
++    produced by Isaac Lab's own camera sensors when they are read. RoboDojo reads Replicator annotators directly, which
++    only receive frames when Kit's app loop runs. Isaac Lab 2.3's ``render()`` flushed physics to Fabric, ran one app
++    update with simulation playback suspended (so physics does not step), and restored the CUDA device.
++    """
++    if not _ISAACLAB3:
++        return
++    from isaaclab.sim import SimulationContext
++
++    if getattr(SimulationContext, "_robodojo_render_patched", False):
++        return
++    original_render = SimulationContext.render
++
++    def render(self, mode=None, skip_app_pumping: bool = False):
++        original_render(self, mode, skip_app_pumping=skip_app_pumping)
++        if skip_app_pumping or self.has_gui:  # with a GUI the Kit visualizer already pumped the app
++            return
++        import omni.kit.app
++        import torch
++
++        self.forward()
++        self.set_setting("/app/player/playSimulations", False)
++        omni.kit.app.get_app().update()
++        self.set_setting("/app/player/playSimulations", True)
++        if "cuda" in str(self.device):
++            torch.cuda.set_device(self.device)
++
++    SimulationContext.render = render
++    SimulationContext._robodojo_render_patched = True
++
++
++def to_isaaclab_quat(quat_wxyz):
++    """RoboDojo quaternion (w, x, y, z) in the order Isaac Lab expects: wxyz in 2.3, xyzw in 3.0."""
++    w, x, y, z = (float(v) for v in quat_wxyz)
++    return (x, y, z, w) if _ISAACLAB3 else (w, x, y, z)
++
++
++def pose_from_isaaclab(pose):
++    """Isaac Lab pose tensor ``(..., 7)`` = position + quaternion in RoboDojo's (w, x, y, z) order.
++
++    Isaac Lab 3.0 reports orientations as (x, y, z, w); Isaac Lab 2.3 as (w, x, y, z). The legacy
++    ``isaacsim.core.prims`` wrappers RoboDojo also uses are (w, x, y, z) in both, so only Isaac Lab data is converted.
++    """
++    if not _ISAACLAB3:
++        return pose
++    return pose[..., [0, 1, 2, 6, 3, 4, 5]]
++
++
++def is_rendering(sim) -> bool:
++    """Whether physics steps should render, for an Isaac Lab ``SimulationContext`` of either version."""
++    if callable(getattr(sim, "has_gui", None)):  # Isaac Lab 2.3
++        return sim.has_gui() or sim.has_rtx_sensors()
++    # Isaac Lab 3.0: is_rendering excludes headless offscreen cameras, which RoboDojo always uses
++    return sim.is_rendering or sim.has_offscreen_render
++
++
++__all__ = [
++    "acquire_physx_interface",
++    "is_rendering",
++    "patch_simulation_context_render",
++    "apply_rtx_render_settings",
++    "configure_legacy_simulation_manager",
++    "create_mdl_material",
++    "legacy_physics_sim_view",
++]
