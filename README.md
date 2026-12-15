@@ -8,23 +8,6 @@
 <p align="center"><b>A Self-Verification Harness for Agentic Robotics</b></p>
 
 <p align="center">
-<a href="https://yzliu84.github.io/">Yize Liu</a><sup>1,*</sup>&nbsp;
-<a href="https://jackyk02.github.io/">Jacky Kwok</a><sup>1,*</sup>&nbsp;
-<a href="https://evelinehong.github.io/">Yining Hong</a><sup>1</sup>&nbsp;
-<a href="https://luispabon.info/">Luis Pabon</a><sup>1</sup>&nbsp;
-<a href="https://jadee-dao.github.io/">Jadelynn Dao</a><sup>1</sup>&nbsp;
-<a href="https://excitedbutter.github.io/">Zhi Cao</a><sup>1</sup>&nbsp;
-<a href="https://chongkaigao.com/">Chongkai Gao</a><sup>1</sup>
-<br>
-<a href="https://yejinc.github.io/">Yejin Choi</a><sup>1</sup>&nbsp;
-<a href="https://www.azaliamirhoseini.com/">Azalia Mirhoseini</a><sup>1</sup>&nbsp;
-<a href="https://profiles.stanford.edu/leonidas-guibas">Leonidas Guibas</a><sup>1</sup>&nbsp;
-<a href="https://profiles.stanford.edu/marco-pavone?tab=bio">Marco Pavone</a><sup>2,1</sup>
-</p>
-
-<p align="center"><sup>1</sup>Stanford University&nbsp;&nbsp;&nbsp;<sup>2</sup>NVIDIA&nbsp;&nbsp;&nbsp;<sup>*</sup>Equal contribution</p>
-
-<p align="center">
 <a href="https://arxiv.org/abs/2611.40769"><img src="https://img.shields.io/badge/arXiv-2611.40769-b31b1b?logo=arxiv&logoColor=white" alt="arXiv"></a>
 <a href="https://roboverify.github.io/"><img src="https://img.shields.io/badge/Website-roboverify.github.io-1f6feb?logo=googlechrome&logoColor=white" alt="Website"></a>
 <a href="https://huggingface.co/datasets/jackyk02/TakeOver-520"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Benchmark-TakeOver--520-ffcc4d" alt="TakeOver-520 on Hugging Face"></a>
@@ -33,24 +16,16 @@
 </p>
 
 <p align="center">
-<a href="https://roboverify.github.io/"><img src="docs/assets/overview.png" width="85%" alt="RoboVerify overview: success rate versus cost per episode on RoboDojo"></a>
-</p>
-
-<p align="center">
 <a href="#overview">Overview</a> ·
+<a href="#quickstart">Quickstart</a> ·
 <a href="#benchmarks">Benchmarks</a> ·
 <a href="#installation">Installation</a> ·
-<a href="#quickstart">Quickstart</a> ·
 <a href="#how-a-round-works">How a round works</a> ·
 <a href="#repository-layout">Repository layout</a> ·
 <a href="#citation">Citation</a>
 </p>
 
 ## Overview
-
-A vision-language-action policy executes a manipulation task; when it fails, an LLM agent takes over and drives the
-robot to complete the task. Each round, the agent reads the robot's cameras and proprioception, may call read-only
-sensor tools, and returns one bounded action.
 
 **RoboVerify** makes each decision more reliable. It samples K candidate actions from the same state (*candidate
 sampling*) and lets the same model, in a fresh context, choose one (*grounded self-verification*). The verifier treats
@@ -63,8 +38,30 @@ is training-free and needs no separate verifier model.
 | `roboverify` | 5 (set with `--samples`) | fresh-context verifier of the same model |
 | `single` | 1 | — |
 
-Both methods use the same model (DeepSeek), generation prompt, observations, tools, action interface and control
-budget. With `roboverify`, the verifier's reading of the task and stage is also passed to the next round's candidates.
+Both methods use the same model (DeepSeek `deepseek-flash`, DeepSeek-V4.1-Flash release 1214), generation prompt,
+observations, tools, action interface and control budget. With `roboverify`, the verifier's reading of the task and
+stage is also passed to the next round's candidates.
+
+## Quickstart
+
+Run DeepSeek K=1 and K=5 on the 20 `put_bottles_into_dustbin` episodes
+([dataset](https://huggingface.co/datasets/jackyk02/robodojo_put_bottles_into_dustbin), 1.1 GB). First set up the
+simulator and grasp service ([docs/robodojo/SETUP.md](docs/robodojo/SETUP.md), steps 1–3 and 6) and fill in
+`examples/robodojo/config.env`.
+
+```bash
+hf download jackyk02/robodojo_put_bottles_into_dustbin --repo-type dataset --local-dir put_bottles
+set -a; source examples/robodojo/config.env; set +a
+export ROBODOJO220_DIR=$PWD/put_bottles
+
+# the subset's layouts and objects on top of RoboDojo's assets
+export ROBODOJO_ASSETS=$PWD/assets && mkdir -p assets && cp -asL $ROBODOJO_ROOT/Assets/. assets/ && cp -r --remove-destination put_bottles/Assets/. assets/
+
+for i in $(seq 0 19); do
+  roboverify robodojo run --method single     --index $i --output results/k1   # K=1
+  roboverify robodojo run --method roboverify --index $i --output results/k5   # K=5
+done
+```
 
 ## Benchmarks
 
@@ -98,23 +95,15 @@ pip install -e .
 Each suite needs its simulator and benchmark package, the Contact-GraspNet grasp service
 (`roboverify-grasp-install`) and a DeepSeek API key; see `docs/<suite>/SETUP.md`.
 
-## Quickstart
-
-```bash
-cp examples/robocasa/config.example.env examples/robocasa/config.env   # then fill it in
-set -a; source examples/robocasa/config.env; set +a
-roboverify robocasa run --method roboverify --case CloseFridge-101000 --output results/roboverify
-roboverify robocasa run --method single --case CloseFridge-101000 --output results/single
-```
-
-`--dry-run` writes the first model request and stops without calling the model.
-
 ## How a round works
 
 1. The agent receives the robot's RGB-D camera images, calibration and proprioception, the original task instruction
    and its own history. The first round also includes the pre-failure history.
 2. Each candidate may call read-only tools (pixel measurement, gripper pose math, history lookup, learned and
    segmentation-based grasp proposals), then returns one JSON action ([action format](docs/robocasa/ACTION_FORMAT.md)).
+   Tool use is capped per candidate and round: after 20 model calls tools are disabled and the candidate is asked
+   for its action; after 50 calls it fails and, with K > 1, the verifier chooses among the others. Set
+   `ROBOVERIFY_TOOL_SOFT_CAP` and `ROBOVERIFY_TOOL_HARD_CAP` to change the caps (0 turns a cap off).
 3. With `roboverify`, the verifier sees the pre-failure history, one record per executed round, the current
    observation, every candidate's output and tool evidence, and the geometric check table, and chooses one candidate.
    Its reading of the task and stage is passed to the next round's candidates (ROUND CONTEXT).

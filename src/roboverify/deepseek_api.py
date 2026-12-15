@@ -8,6 +8,7 @@ import copy
 import hashlib
 import http.client
 import json
+import os
 import socket
 import threading
 import time
@@ -21,7 +22,10 @@ from .encoding import compact, slim
 from .files import write_json
 
 BASE_URL = "https://api.deepseek.com"
-MODEL = "deepseek-flash"
+# DeepSeek exposes no dated model ids: `deepseek-flash` is the current DeepSeek-V4.1-Flash release. RoboVerify is
+# evaluated on its 1214 release; model_version() records what the API serves and run warns if it differs.
+MODEL = os.environ.get("ROBOVERIFY_DEEPSEEK_MODEL", "deepseek-flash")
+EXPECTED_VERSION = "1214"
 REQUEST_TIMEOUT_S = 1800
 UPLOAD_TIMEOUT_S = 600
 FILE_TTL_S = 2592000
@@ -82,7 +86,11 @@ def upload_image(data, mime, cache_dir, key):
         cached = folder / "response.json"
         if cached.exists():
             value = json.loads(cached.read_text())
-            if value["bytes"] == len(data) and value.get("expires_at", time.time() + 1) > time.time() + 60:
+            if (
+                value["bytes"] == len(data)
+                and "deleted_at" not in value
+                and value.get("expires_at", time.time() + 1) > time.time() + 60
+            ):
                 return value["id"]
         extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}[mime]
         filename = "image-" + digest + "." + extension
@@ -121,6 +129,42 @@ def upload_image(data, mime, cache_dir, key):
         return value["id"]
 
 
+def delete_uploads(cache_dir):
+    """Delete every file this cache uploaded (DeepSeek allows 10,000 stored files per account, across all its keys).
+
+    Called when an episode ends; entries are kept, marked deleted_at, so the record stays and nothing reuses a
+    deleted id. Never raises: a file that cannot be deleted still expires after FILE_TTL_S.
+    """
+    deleted, failed = 0, []
+    try:
+        key = config.deepseek_api_key()
+        for cached in sorted(Path(cache_dir).glob("*/response.json")):
+            value = json.loads(cached.read_text())
+            if "deleted_at" in value:
+                continue
+            request = urllib.request.Request(
+                BASE_URL + "/files/" + value["id"], method="DELETE", headers={"Authorization": "Bearer " + key}
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=60):
+                    pass
+            except urllib.error.HTTPError as error:
+                if error.code != 404:  # 404: already gone
+                    failed.append(dict(id=value["id"], status=error.code))
+                    continue
+            except Exception as error:
+                failed.append(dict(id=value["id"], error=f"{type(error).__name__}: {error}"))
+                continue
+            value["deleted_at"] = time.time()
+            cached.write_text(json.dumps(value))
+            deleted += 1
+    except Exception as error:
+        failed.append(dict(error=f"{type(error).__name__}: {error}"))
+    if deleted or failed:
+        write_json(Path(cache_dir) / "uploads-deleted.json", dict(deleted=deleted, failed=failed, at=time.time()))
+    return deleted, failed
+
+
 def replace_images(body, resolve):
     """Replace inline image blocks by file references; everything else stays identical."""
     result = copy.deepcopy(body)
@@ -141,6 +185,31 @@ def replace_images(body, resolve):
             content[ci] = {"type": "file", "file_id": file_id}
             refs.append(dict(message_index=mi, content_index=ci, file_id=file_id, image_sha256=_sha(data)))
     return result, refs
+
+
+_version = {}
+
+
+def model_version():
+    """Name and release badge the API reports for MODEL (e.g. DeepSeek-V4.1-Flash, 1214); cached per process."""
+    if "value" not in _version:
+        value = dict(id=MODEL, name=None, version=None)
+        try:
+            request = urllib.request.Request(
+                BASE_URL + "/models", headers={"Authorization": "Bearer " + config.deepseek_api_key()}
+            )
+            with urllib.request.urlopen(request, timeout=60) as response:
+                models = json.load(response)["data"]
+            entry = next(m for m in models if m["id"] == MODEL)
+            badge = entry.get("client_metadata", {}).get("deepseek-harness", {}).get("badge", {})
+            value.update(name=entry.get("name"), version=badge.get("text"))
+        except Exception as error:  # the run does not depend on it
+            value["error"] = f"{type(error).__name__}: {error}"
+        if value["version"] != EXPECTED_VERSION:
+            print(f"warning: {MODEL} is served as {value.get('name')} {value.get('version')}; RoboVerify was "
+                  f"evaluated on the {EXPECTED_VERSION} release", flush=True)
+        _version["value"] = value
+    return _version["value"]
 
 
 def chat(body, folder, cache_dir):
