@@ -6,6 +6,7 @@ previous round, and the chosen action is executed unchanged.
 """
 import copy
 import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,18 @@ from .files import write_json
 from .usage import Ledger
 
 MAX_INTERFACE_FEEDBACK = 9
+# Per candidate and round, counted in model calls (each may request several tools). From the soft cap on, tools are
+# disabled (tool_choice "none") and the candidate is asked for its action; at the hard cap the candidate fails and,
+# with K > 1, the verifier chooses among the others. 0 disables a cap.
+TOOL_SOFT_CAP = int(os.environ.get("ROBOVERIFY_TOOL_SOFT_CAP", "20"))
+TOOL_HARD_CAP = int(os.environ.get("ROBOVERIFY_TOOL_HARD_CAP", "50"))
+# Uploaded images are deleted from the DeepSeek Files API when the episode ends; set to 1 to keep them (they expire
+# after 30 days).
+KEEP_UPLOADS = os.environ.get("ROBOVERIFY_KEEP_UPLOADS", "0")
+TOOL_BUDGET_MESSAGE = (
+    "Tool budget for this round is used up: tools are disabled. Return your action now as the final JSON, based on "
+    "the observations and measurements you already have."
+)
 
 
 class DryRunComplete(BaseException):
@@ -66,19 +79,21 @@ class DeepSeekClient:
             self.root / "model-identity.json",
             dict(
                 model=deepseek_api.MODEL,
+                served=deepseek_api.model_version() if not dry_run else None,
                 samples=self.count,
+                tool_cap=dict(soft=TOOL_SOFT_CAP, hard=TOOL_HARD_CAP),
                 thinking={"type": "enabled"},
                 max_tokens=65536,
                 temperature=1,
             ),
         )
 
-    def _body(self, messages):
+    def _body(self, messages, tool_choice="auto"):
         return dict(
             model=deepseek_api.MODEL,
             messages=messages,
             tools=self.tools,
-            tool_choice="auto",
+            tool_choice=tool_choice,
             thinking={"type": "enabled"},
             max_tokens=65536,
             temperature=1.0,
@@ -118,12 +133,22 @@ class DeepSeekClient:
         messages.append({"role": "user", "content": content(inputs)})
         feedback = 0
         evidence = []
+        calls = 0  # model calls by this candidate in this round
         while True:
+            if TOOL_HARD_CAP and calls >= TOOL_HARD_CAP:
+                raise RuntimeError(f"Tool-call hard cap reached ({TOOL_HARD_CAP} model calls this round)")
+            capped = bool(TOOL_SOFT_CAP) and calls >= TOOL_SOFT_CAP
+            if capped and calls == TOOL_SOFT_CAP:
+                messages.append({"role": "user", "content": TOOL_BUDGET_MESSAGE})
+            calls += 1
             ctx = dict(context, candidate=index, provider_call=self.serial[index])
+            if capped:
+                ctx["tool_budget_exhausted"] = True
             folder = self.root / f"candidate_{index:03d}" / f"call_{self.serial[index]:04d}"
             self.serial[index] += 1
             try:
-                response, wall = deepseek_api.chat(self._body(messages), folder, self.file_cache)
+                body = self._body(messages, tool_choice="none" if capped else "auto")
+                response, wall = deepseek_api.chat(body, folder, self.file_cache)
             except BaseException as error:
                 self.ledger.unknown("generation", ctx, str(error))
                 raise
@@ -246,3 +271,5 @@ class DeepSeekClient:
 
     def close(self):
         self.ledger.save()
+        if KEEP_UPLOADS != "1" and not self.dry_run:
+            deepseek_api.delete_uploads(self.file_cache)
